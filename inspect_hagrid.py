@@ -8,7 +8,7 @@ from matplotlib import pyplot as plt
 # -----------------------------
 # CONFIG
 # -----------------------------
-DATASET_PATH = r"C:\Users\utilizador\Desktop\VisaoComputacional"
+DATASET_PATH = r"C:\Users\utilizador\Desktop\VisaoComputacional\VisaoComputacional\HaGRIDv2_dataset_512"
 
 # Number of samples to visualize per class
 SAMPLES_PER_CLASS = 5
@@ -115,7 +115,7 @@ if __name__ == "__main__":
     print("-----------------------------------")
 
     # 1. List gesture classes
-    classes = list_classes(DATASET_PATH)
+    classes = [c for c in list_classes(DATASET_PATH) if not c.startswith(".")]
     print("\n📂 Gesture Classes Found:")
     for cls in classes:
         print(" -", cls)
@@ -139,3 +139,43 @@ if __name__ == "__main__":
     inspect_resolutions(DATASET_PATH, classes)
 
     print("\n✅ Dataset inspection complete!\n")
+
+#📊 Image Count Per Class:
+#call                : 28061
+#dislike             : 31624
+#fist                : 31543
+#four                : 31436
+#grabbing            : 36352
+#grip                : 36406
+#hand_heart          : 29576
+#hand_heart2         : 31986
+#holy                : 39402
+#like                : 31244
+#little_finger       : 36301
+#middle_finger       : 38034
+#mute                : 32349
+#no_gesture          : 2164
+#ok                  : 31153
+#one                 : 31872
+#palm                : 31710
+#peace               : 31801
+#peace_inverted      : 29849
+#point               : 37679
+#rock                : 32182
+#stop                : 31268
+#stop_inverted       : 30300
+#take_picture        : 28767
+#three               : 30721
+#three2              : 29626
+#three3              : 40354
+#three_gun           : 37543
+#thumb_index         : 46995
+#thumb_index2        : 18916
+#timeout             : 29679
+#two_up              : 30688
+#two_up_inverted     : 29991
+#xsign               : 38586
+
+#📈 Dataset Summary:
+#Total images: 1086158
+#Number of classes: 34

@@ -7,3 +7,4 @@ __pycache__/
 *.pt
 *.onnx
 *.pyc
+HaGRIDv2_dataset_512/
