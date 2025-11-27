@@ -86,7 +86,7 @@ def get_train_transforms(image_size=224):
         # Geometric augmentations
         transforms.RandomHorizontalFlip(p=0.5),
         transforms.RandomRotation(degrees=10),
-        transforms.RandomPerspective(distortion_scale=0.3, p=0.3),
+        #transforms.RandomPerspective(distortion_scale=0.3, p=0.3),
 
         # Photometric augmentations
         transforms.ColorJitter(
@@ -97,18 +97,18 @@ def get_train_transforms(image_size=224):
         ),
 
         # Motion blur (simulating hand movement)
-        RandomMotionBlur(max_kernel_size=7, p=0.3),
+        #RandomMotionBlur(max_kernel_size=7, p=0.3),
 
         transforms.ToTensor(),
 
         # Gaussian noise (sensor / environment noise)
-        AddGaussianNoise(mean=0.0, std=0.02, p=0.3),
+        #AddGaussianNoise(mean=0.0, std=0.02, p=0.3),
 
         # Normalization (standard ImageNet stats)
         transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
 
         # Random Erasing (Cutout - occlusions, partial visibility)
-        transforms.RandomErasing(p=0.3, scale=(0.02, 0.2), ratio=(0.3, 3.3))
+        #transforms.RandomErasing(p=0.3, scale=(0.02, 0.2), ratio=(0.3, 3.3))
     ])
 
 
