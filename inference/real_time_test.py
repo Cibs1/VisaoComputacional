@@ -1,0 +1,350 @@
+# inference/real_time_test.py
+
+"""
+Real-time hand gesture recognition using webcam.
+
+- Loads a trained MobileNetV2 checkpoint
+- Classifies full frames into HaGRID gestures
+- Controls the OS:
+    * fist  -> palm  : maximize active window
+    * palm  -> fist  : restore active window
+    * "one"          : activates cursor control (follow index fingertip)
+    * "point"        : left click (rate limited)
+"""
+
+import os
+import sys
+import argparse
+import time
+from collections import deque
+
+import cv2
+import torch
+import torch.nn as nn
+from torchvision import models, transforms
+import numpy as np
+import pyautogui
+
+# ----------------------------------------------------------
+# Project root on sys.path (for controller / tracking modules)
+# ----------------------------------------------------------
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.append(PROJECT_ROOT)
+
+from controller.os_control import move_cursor, left_click, maximize_window, restore_window, mute_system, unmute_system
+from tracking.hand_tracker_thread import HandTrackerThread
+
+
+# ---------------------------------------
+# MODEL CREATION
+# ---------------------------------------
+def create_model(num_classes: int):
+    from torchvision.models import mobilenet_v2, MobileNet_V2_Weights
+    model = mobilenet_v2(weights=MobileNet_V2_Weights.IMAGENET1K_V2)
+    model.classifier = nn.Sequential(
+        nn.Dropout(p=0.2),
+        nn.Linear(model.last_channel, num_classes)
+    )
+    return model
+
+
+# ---------------------------------------
+# IMAGE PREPROCESSING (full-frame, no crop)
+# ---------------------------------------
+def get_transform():
+    return transforms.Compose([
+        transforms.ToPILImage(),
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225]
+        )
+    ])
+
+
+# ---------------------------------------
+# LOAD MODEL
+# ---------------------------------------
+def load_model(checkpoint_path, device):
+    print(f"📂 Loading checkpoint: {checkpoint_path}")
+
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    class_names = checkpoint["class_names"]
+
+    model = create_model(len(class_names)).to(device)
+    model.load_state_dict(checkpoint["state_dict"])
+    model.eval()
+
+    print("✅ Model loaded!")
+    print(f"   Classes:  {len(class_names)}")
+    print(f"   Gestures: {', '.join(class_names)}\n")
+
+    return model, class_names
+
+
+# ---------------------------------------
+# SMOOTH PREDICTIONS
+# ---------------------------------------
+class PredictionSmoother:
+    def __init__(self, window_size=5):
+        self.window = deque(maxlen=window_size)
+
+    def add(self, pred_idx: int):
+        self.window.append(pred_idx)
+
+    def get_smooth_prediction(self):
+        if not self.window:
+            return None
+        # Majority vote in the window
+        return max(set(self.window), key=self.window.count)
+
+    def get_confidence(self, prediction_idx: int):
+        if not self.window:
+            return 0.0
+        return self.window.count(prediction_idx) / len(self.window)
+
+
+# ---------------------------------------
+# DRAW UI
+# ---------------------------------------
+def draw_ui(frame, gesture, confidence, fps, show_stats=True):
+    h, w = frame.shape[:2]
+    overlay = frame.copy()
+
+    # Dark top bar
+    cv2.rectangle(overlay, (0, 0), (w, 120), (0, 0, 0), -1)
+    frame = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
+
+    # Gesture text
+    gesture_text = gesture if gesture else "No prediction"
+    color = (0, 255, 0) if confidence > 0.6 else (0, 255, 255) if confidence > 0.4 else (0, 0, 255)
+
+    cv2.putText(frame, gesture_text, (20, 50),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.5, color, 3)
+
+    # Confidence bar
+    bar_width = int(300 * confidence)
+    cv2.rectangle(frame, (20, 70), (320, 90), (50, 50, 50), -1)
+    cv2.rectangle(frame, (20, 70), (20 + bar_width, 90), color, -1)
+    cv2.putText(frame, f"{confidence * 100:.0f}%", (330, 85),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+    if show_stats:
+        cv2.putText(frame, f"FPS: {fps:.1f}", (w - 120, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        cv2.putText(frame, "Press 'q' to quit | 's' to toggle stats", (20, h - 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+    return frame
+
+
+# ---------------------------------------
+# MAIN LOOP
+# ---------------------------------------
+def run_realtime_inference(checkpoint_path, camera_id=0):
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"🖥️ Using device: {device}\n")
+
+    # Start background hand tracking thread
+    hand_tracker = HandTrackerThread()
+    hand_tracker.start()
+
+    model, class_names = load_model(checkpoint_path, device)
+    transform = get_transform()
+    smoother = PredictionSmoother(window_size=7)
+
+    cap = cv2.VideoCapture(camera_id)
+    if not cap.isOpened():
+        print("❌ Cannot open camera!")
+        return
+
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+
+    print("🎥 Starting inference...")
+    print("   Gestures controlling OS:")
+    print("    • fist  → palm  : maximize window")
+    print("    • palm  → fist  : restore window")
+    print("    • one           : move cursor (index fingertip)")
+    print("    • point         : left click")
+    print("    • mute          : mute")
+    print("    • stop + mute   : unmute\n")
+
+    fps_counter = deque(maxlen=30)
+    show_stats = True
+
+    # ---- STATE FOR OS CONTROL ----
+    last_gesture = None
+    window_is_maximized = False
+
+    system_is_muted = False
+    last_audio_gesture = None  # for the stop → mute sequence
+
+    cursor_mode = False
+    cursor_smooth_x = 0.0
+    cursor_smooth_y = 0.0
+    cursor_alpha = 0.22  # smoothing
+
+    last_click_time = time.time()
+    CLICK_INTERVAL = 0.8  # seconds
+
+    while True:
+        frame_start = time.time()
+
+        ret, frame = cap.read()
+        if not ret:
+            print("❌ Failed to grab frame")
+            break
+
+        # Mirror image
+        frame = cv2.flip(frame, 1)
+
+        # --- CNN inference on full frame ---
+        with torch.no_grad():
+            input_tensor = transform(frame).unsqueeze(0).to(device)
+            out = model(input_tensor)
+            probs = torch.softmax(out, dim=1)
+            conf_tensor, pred_tensor = probs.max(1)
+
+        raw_pred_idx = pred_tensor.item()
+        smoother.add(raw_pred_idx)
+        smooth_pred_idx = smoother.get_smooth_prediction()
+
+        if smooth_pred_idx is not None:
+            smooth_conf = smoother.get_confidence(smooth_pred_idx)
+            gesture = class_names[smooth_pred_idx]
+        else:
+            smooth_conf = 0.0
+            gesture = None
+
+        # -----------------------------
+        # WINDOW MAXIMIZE / RESTORE LOGIC
+        # -----------------------------
+        if gesture is not None and last_gesture is not None and gesture != last_gesture:
+
+            # fist → palm : maximize
+            if last_gesture == "fist" and gesture == "palm":
+                if not window_is_maximized:
+                    print("🖐️ Transition fist → palm → MAXIMIZE window")
+                    maximize_window()
+                    window_is_maximized = True
+
+            # palm → fist : restore
+            if last_gesture == "palm" and gesture == "fist":
+                if window_is_maximized:
+                    print("✊ Transition palm → fist → RESTORE window")
+                    restore_window()
+                    window_is_maximized = False
+
+        last_gesture = gesture
+
+                # -----------------------------
+        # AUDIO CONTROL (mute / unmute)
+        # Trigger only when gesture CHANGES.
+        # -----------------------------
+
+        if gesture != last_audio_gesture:   # <-- prevents spam
+            if gesture == "mute":
+                if system_is_muted:
+                    # Only unmute if STOP came BEFORE this mute
+                    if last_audio_gesture == "stop":
+                        unmute_system()
+                        system_is_muted = False
+                        print("🔊 stop → mute → UNMUTE")
+                    else:
+                        print("🔇 Already muted (ignored)")
+                else:
+                    mute_system()
+                    system_is_muted = True
+                    print("🔇 MUTED")
+
+            elif gesture == "stop":
+                print("✋ STOP detected → next MUTE = UNMUTE")
+
+        # Update gesture memory
+        last_audio_gesture = gesture
+
+
+        # -----------------------------
+        # CURSOR CONTROL (gesture = "one")
+        # -----------------------------
+        cursor_mode = (gesture == "one")
+
+        # We still update the tracker with *every* frame
+        hand_tracker.update_frame(frame)
+
+        coords = hand_tracker.get_fingertip() if cursor_mode else None
+
+        if cursor_mode and coords is not None:
+            x, y = coords
+            screen_w, screen_h = pyautogui.size()
+            cam_w, cam_h = frame.shape[1], frame.shape[0]
+
+            # Map camera coords → screen coords
+            target_x = int((x / cam_w) * screen_w)
+            target_y = int((y / cam_h) * screen_h)
+
+            # Smooth cursor to avoid jitter
+            cursor_smooth_x = cursor_smooth_x * (1 - cursor_alpha) + target_x * cursor_alpha
+            cursor_smooth_y = cursor_smooth_y * (1 - cursor_alpha) + target_y * cursor_alpha
+
+            move_cursor(int(cursor_smooth_x), int(cursor_smooth_y))
+
+        # -----------------------------
+        # CLICK CONTROL (gesture = "point")
+        # Debounced, and can optionally require cursor_mode if you prefer
+        # -----------------------------
+        now = time.time()
+        if gesture == "point" and (now - last_click_time) >= CLICK_INTERVAL:
+            left_click()
+            last_click_time = now
+            print("🖱 Click!")
+
+        # -----------------------------
+        # FPS + UI
+        # -----------------------------
+        fps = 1.0 / (time.time() - frame_start)
+        fps_counter.append(fps)
+        avg_fps = np.mean(fps_counter) if fps_counter else 0.0
+
+        frame_ui = draw_ui(frame, gesture, smooth_conf, avg_fps, show_stats)
+        cv2.imshow("Hand Gesture Recognition (q=quit, s=stats)", frame_ui)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            print("👋 Quitting...")
+            break
+        elif key == ord('s'):
+            show_stats = not show_stats
+
+    hand_tracker.stop()
+    cap.release()
+    cv2.destroyAllWindows()
+    print("✅ Done.")
+
+
+
+# ---------------------------------------
+# MAIN ENTRY
+# ---------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="Real-time gesture recognition")
+    parser.add_argument("--checkpoint", type=str, required=True,
+                        help="Path to checkpoint (e.g. training/checkpoints/best_model.pth)")
+    parser.add_argument("--camera", type=int, default=0,
+                        help="Camera ID (default: 0)")
+    args = parser.parse_args()
+
+    if not os.path.exists(args.checkpoint):
+        print(f"❌ Checkpoint not found: {args.checkpoint}")
+        return
+
+    run_realtime_inference(args.checkpoint, args.camera)
+
+
+if __name__ == "__main__":
+    main()

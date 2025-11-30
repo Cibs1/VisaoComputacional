@@ -1,34 +1,35 @@
+import win32gui
+import win32con
 import pyautogui
-import pygetwindow as gw
 import time
 
-def get_active_window():
-    try:
-        return gw.getActiveWindow()
-    except:
-        return None
-
-def is_maximized(win):
-    if win is None:
-        return False
-
-    screen_w, screen_h = pyautogui.size()
-    return (win.width >= screen_w - 20 and win.height >= screen_h - 20)
+def maximize_window():
+    hwnd = win32gui.GetForegroundWindow()
+    win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
 
 def restore_window():
-    win = get_active_window()
-    if win is None:
-        return
+    hwnd = win32gui.GetForegroundWindow()
+    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
 
-    if is_maximized(win):
-        pyautogui.hotkey("win", "down")
-        time.sleep(0.05)
+def move_cursor(x, y):
+    pyautogui.moveTo(x, y, duration=0)  # no smoothing here
 
-def maximize_window():
-    win = get_active_window()
-    if win is None:
-        return
-    
-    if not is_maximized(win):
-        pyautogui.hotkey("win", "up")
-        time.sleep(0.05)
+def left_click():
+    pyautogui.click()
+
+def double_click():
+    pyautogui.doubleClick()
+
+def mute_system():
+    """Mute system volume."""
+    pyautogui.press("volumemute")
+    print("🔇 System MUTED")
+
+def unmute_system():
+    """Unmute system volume."""
+    # On Windows, pressing volumemute toggles mute/unmute.
+    # To FORCE unmute, press volume up then immediately volume down.
+    pyautogui.press("volumeup")
+    time.sleep(0.05)
+    pyautogui.press("volumedown")
+    print("🔊 System UNMUTED")

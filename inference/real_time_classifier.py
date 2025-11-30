@@ -7,7 +7,7 @@ from torchvision import transforms
 from PIL import Image
 import mediapipe as mp
 import os
-
+import math
 from collections import deque, Counter
 
 # Load model + transforms
@@ -21,7 +21,7 @@ from controller.os_control import maximize_window, restore_window
 # ------------------------------------------
 def load_classifier():
     model = create_model().to(DEVICE)
-    best_model = os.path.join(SAVE_DIR, "best_model.pth")
+    best_model = os.path.join(SAVE_DIR, "epoch_08.pth")
 
     checkpoint = torch.load(best_model, map_location=DEVICE)
     model.load_state_dict(checkpoint["state_dict"])
@@ -52,24 +52,39 @@ hands = mp_hands.Hands(
 # ------------------------------------------
 # 3. Crop hand from landmarks
 # ------------------------------------------
-def extract_hand_crop(frame, landmarks, padding=40):
+def extract_hand_crop(frame, hand_landmarks, padding_factor=1.4):
+    """
+    Extract a stable, properly padded, axis-aligned crop around the detected hand.
+    This makes MediaPipe output match HaGRID-style inputs.
+    """
     h, w, _ = frame.shape
 
-    xs = [lm.x * w for lm in landmarks]
-    ys = [lm.y * h for lm in landmarks]
+    # Convert normalized MP coordinates → pixel coordinates
+    xs = [lm.x * w for lm in hand_landmarks]
+    ys = [lm.y * h for lm in hand_landmarks]
 
-    x_min, x_max = int(min(xs)), int(max(xs))
-    y_min, y_max = int(min(ys)), int(max(ys))
+    # Compute tight bounding box
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
 
-    # Add padding
-    x_min = max(0, x_min - padding)
-    y_min = max(0, y_min - padding)
-    x_max = min(w, x_max + padding)
-    y_max = min(h, y_max + padding)
+    # Compute center + box size
+    cx = (x_min + x_max) / 2
+    cy = (y_min + y_max) / 2
+    bw = (x_max - x_min)
+    bh = (y_max - y_min)
 
-    crop = frame[y_min:y_max, x_min:x_max]
+    # Make box square (HaGRID hands are generally square-cropped)
+    half_size = max(bw, bh) / 2 * padding_factor
+
+    # Final padded square box
+    x1 = int(max(cx - half_size, 0))
+    y1 = int(max(cy - half_size, 0))
+    x2 = int(min(cx + half_size, w))
+    y2 = int(min(cy + half_size, h))
+
+    crop = frame[y1:y2, x1:x2]
+
     return crop
-
 
 # ------------------------------------------
 # 4. Predict gesture from cropped hand

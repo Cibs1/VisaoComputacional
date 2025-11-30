@@ -2,7 +2,7 @@ venv/
 beforeModel/venv/
 */venv/
 __pycache__/
-*.pth
+
 *.pkl
 *.pt
 *.onnx
