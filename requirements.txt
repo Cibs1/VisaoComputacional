@@ -2,4 +2,21 @@ opencv-python
 mediapipe
 pyautogui
 pygetwindow
-pywin32
+# Windows-only (remove on macOS/Linux)
+# pywin32
+
+# Deep Learning
+torch
+torchvision
+
+# Image Processing
+Pillow
+numpy
+
+# Progress bars (for training)
+tqdm
+
+# Visualization (for evaluation)
+matplotlib
+seaborn
+scikit-learn

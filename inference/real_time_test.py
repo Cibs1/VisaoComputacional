@@ -172,7 +172,7 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
     print("    • one           : move cursor (index fingertip)")
     print("    • point         : left click")
     print("    • mute          : mute")
-    print("    • stop + mute   : unmute\n")
+    print("    • two_up + mute : unmute\n")
 
     fps_counter = deque(maxlen=30)
     show_stats = True
@@ -182,7 +182,7 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
     window_is_maximized = False
 
     system_is_muted = False
-    last_audio_gesture = None  # for the stop → mute sequence
+    last_audio_gesture = None  # for the two_up → mute sequence
 
     cursor_mode = False
     cursor_smooth_x = 0.0
@@ -250,11 +250,11 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
         if gesture != last_audio_gesture:   # <-- prevents spam
             if gesture == "mute":
                 if system_is_muted:
-                    # Only unmute if STOP came BEFORE this mute
-                    if last_audio_gesture == "stop":
+                    # Only unmute if two_up came BEFORE this mute
+                    if last_audio_gesture == "two_up":
                         unmute_system()
                         system_is_muted = False
-                        print("🔊 stop → mute → UNMUTE")
+                        print("🔊 two_up → mute → UNMUTE")
                     else:
                         print("🔇 Already muted (ignored)")
                 else:
@@ -262,8 +262,8 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
                     system_is_muted = True
                     print("🔇 MUTED")
 
-            elif gesture == "stop":
-                print("✋ STOP detected → next MUTE = UNMUTE")
+            elif gesture == "two_up":
+                print("✌️ TWO_UP detected → next MUTE = UNMUTE")
 
         # Update gesture memory
         last_audio_gesture = gesture

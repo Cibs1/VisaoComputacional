@@ -1,6 +1,7 @@
 venv/
 beforeModel/venv/
 */venv/
+myenv/
 __pycache__/
 
 *.pkl
