@@ -32,7 +32,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.append(PROJECT_ROOT)
 
-from controller.os_control import move_cursor, left_click, maximize_window, restore_window, mute_system, unmute_system
+from controller.os_control import move_cursor, left_click, maximize_window, restore_window, mute_system, unmute_system, move_window, get_window_position
 from tracking.hand_tracker_thread import HandTrackerThread
 
 
@@ -171,6 +171,7 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
     print("    • palm  → fist  : restore window")
     print("    • one           : move cursor (index fingertip)")
     print("    • point         : left click")
+    print("    • grip          : drag window (move hand to move window)")
     print("    • mute          : mute")
     print("    • two_up + mute : unmute\n")
 
@@ -188,6 +189,14 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
     cursor_smooth_x = 0.0
     cursor_smooth_y = 0.0
     cursor_alpha = 0.22  # smoothing
+
+    # Window dragging state
+    drag_mode = False
+    drag_start_x = None
+    drag_start_y = None
+    window_start_x = None
+    window_start_y = None
+    drag_alpha = 0.3  # smoothing for window movement
 
     last_click_time = time.time()
     CLICK_INTERVAL = 0.8  # seconds
@@ -293,6 +302,59 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
             cursor_smooth_y = cursor_smooth_y * (1 - cursor_alpha) + target_y * cursor_alpha
 
             move_cursor(int(cursor_smooth_x), int(cursor_smooth_y))
+
+        # -----------------------------
+        # WINDOW DRAGGING (gesture = "grip")
+        # -----------------------------
+        grip_mode = (gesture == "grip")
+        hand_center = hand_tracker.get_hand_center() if grip_mode else None
+
+        if grip_mode and hand_center is not None:
+            h_x, h_y = hand_center
+            screen_w, screen_h = pyautogui.size()
+            cam_w, cam_h = frame.shape[1], frame.shape[0]
+
+            # Map camera coords → screen coords
+            screen_x = (h_x / cam_w) * screen_w
+            screen_y = (h_y / cam_h) * screen_h
+
+            if not drag_mode:
+                # Start dragging: record initial positions
+                drag_mode = True
+                drag_start_x = screen_x
+                drag_start_y = screen_y
+                win_pos = get_window_position()
+                if win_pos:
+                    window_start_x, window_start_y = win_pos
+                    print("✊ GRIP detected → Window dragging started")
+                else:
+                    drag_mode = False
+            else:
+                # Continue dragging: calculate delta and move window
+                if window_start_x is not None and window_start_y is not None:
+                    # Calculate movement delta
+                    delta_x = screen_x - drag_start_x
+                    delta_y = screen_y - drag_start_y
+
+                    # Apply smoothing
+                    if abs(delta_x) > 2 or abs(delta_y) > 2:  # Threshold to avoid micro-movements
+                        new_x = window_start_x + delta_x
+                        new_y = window_start_y + delta_y
+
+                        # Clamp to screen bounds
+                        new_x = max(0, min(new_x, screen_w - 100))
+                        new_y = max(0, min(new_y, screen_h - 100))
+
+                        move_window(new_x, new_y)
+        else:
+            # Stop dragging when grip gesture ends
+            if drag_mode:
+                drag_mode = False
+                drag_start_x = None
+                drag_start_y = None
+                window_start_x = None
+                window_start_y = None
+                print("✋ GRIP released → Window dragging stopped")
 
         # -----------------------------
         # CLICK CONTROL (gesture = "point")

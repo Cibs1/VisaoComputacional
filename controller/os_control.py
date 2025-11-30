@@ -89,3 +89,66 @@ def unmute_system():
     time.sleep(0.05)
     pyautogui.press("volumedown")
     print("🔊 System UNMUTED")
+
+def get_window_position():
+    """Get the current position of the active window (returns (x, y) or None)."""
+    if platform.system() == "Windows":
+        if win32gui is None:
+            return None
+        hwnd = win32gui.GetForegroundWindow()
+        rect = win32gui.GetWindowRect(hwnd)
+        return (rect[0], rect[1])  # top-left corner
+    elif platform.system() == "Darwin":  # macOS
+        script = '''
+        tell application "System Events"
+            set frontApp to first application process whose frontmost is true
+            tell frontApp
+                try
+                    set winPos to position of window 1
+                    return (item 1 of winPos) & "," & (item 2 of winPos)
+                on error
+                    return ""
+                end try
+            end tell
+        end tell
+        '''
+        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if result.returncode == 0 and result.stdout.strip():
+            try:
+                x, y = map(int, result.stdout.strip().split(","))
+                return (x, y)
+            except:
+                return None
+        return None
+    else:
+        return None
+
+def move_window(x, y):
+    """Move the active window to the specified screen coordinates (cross-platform)."""
+    if platform.system() == "Windows":
+        if win32gui is None:
+            return
+        hwnd = win32gui.GetForegroundWindow()
+        # Get current window rect
+        rect = win32gui.GetWindowRect(hwnd)
+        width = rect[2] - rect[0]
+        height = rect[3] - rect[1]
+        # Move window (x, y are the new top-left corner)
+        win32gui.SetWindowPos(hwnd, win32con.HWND_TOP, int(x), int(y), width, height, 0)
+    elif platform.system() == "Darwin":  # macOS
+        # Use AppleScript to move window
+        script = f'''
+        tell application "System Events"
+            set frontApp to first application process whose frontmost is true
+            tell frontApp
+                try
+                    set position of window 1 to {{{int(x)}, {int(y)}}}
+                on error
+                    -- Some windows don't support position setting
+                end try
+            end tell
+        end tell
+        '''
+        subprocess.run(["osascript", "-e", script], check=False, capture_output=True)
+    else:
+        pass  # Not implemented for other platforms

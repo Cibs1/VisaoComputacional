@@ -17,6 +17,7 @@ class HandTrackerThread:
         self.lock = threading.Lock()
         self.latest_frame = None
         self.latest_coords = None
+        self.latest_hand_center = None
         self.running = False
 
     def start(self):
@@ -37,6 +38,11 @@ class HandTrackerThread:
         """Get latest processed fingertip coordinates."""
         with self.lock:
             return self.latest_coords
+    
+    def get_hand_center(self):
+        """Get hand center (wrist) coordinates for dragging."""
+        with self.lock:
+            return self.latest_hand_center
 
     def _loop(self):
         """Tracking loop (runs in background thread)."""
@@ -52,15 +58,21 @@ class HandTrackerThread:
             results = self.hands.process(img_rgb)
 
             fingertip = None
+            hand_center = None
 
             if results.multi_hand_landmarks:
                 hand = results.multi_hand_landmarks[0]
 
+                h, w, _ = frame.shape
+                
                 # Get INDEX fingertip (landmark id 8)
                 lm = hand.landmark[8]
-
-                h, w, _ = frame.shape
                 fingertip = (int(lm.x * w), int(lm.y * h))
+                
+                # Get wrist (landmark id 0) for hand center
+                wrist = hand.landmark[0]
+                hand_center = (int(wrist.x * w), int(wrist.y * h))
 
             with self.lock:
                 self.latest_coords = fingertip
+                self.latest_hand_center = hand_center
