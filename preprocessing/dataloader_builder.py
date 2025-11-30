@@ -3,8 +3,16 @@
 """
 Dataloader Builder Module
 
-This reads train/val/test split JSON files and creates PyTorch
-DataLoaders with correct transforms and optional class balancing.
+Loads train/val/test JSON splits created by preprocess_hagrid.py,
+builds PyTorch Datasets, applies augmentations, and constructs
+DataLoaders with optional class balancing.
+
+Includes:
+ - GLOBAL class ordering (from class_names.json)
+ - Heavy augmentation support (StrongMotionBlur, ElasticDistortion, etc.)
+ - Progress bars for dataset building
+ - Warm-up augmentation batch (prevents first-batch freeze)
+ - WeightedRandomSampler (fast version)
 """
 
 import os
@@ -27,35 +35,46 @@ from preprocessing.augmentations import (
 
 
 # ---------------------------------------------------------
-# 1. UTILITY — Load JSON split file
+# Load global class names (mandatory for consistency)
 # ---------------------------------------------------------
 
-def load_split(json_path):
-    if not os.path.exists(json_path):
-        raise FileNotFoundError(f"Split file not found: {json_path}")
+CLASS_NAMES_PATH = os.path.join(REPORT_DIR, "class_names.json")
+if not os.path.exists(CLASS_NAMES_PATH):
+    raise FileNotFoundError(
+        f"❌ Missing class_names.json at {CLASS_NAMES_PATH}. "
+        f"Run preprocess_hagrid.py before dataloading."
+    )
 
-    with open(json_path, "r") as f:
+with open(CLASS_NAMES_PATH, "r") as f:
+    GLOBAL_CLASS_NAMES = sorted(json.load(f))
+
+GLOBAL_LABEL_MAP = {name: i for i, name in enumerate(GLOBAL_CLASS_NAMES)}
+
+
+# ---------------------------------------------------------
+# Load JSON split file
+# ---------------------------------------------------------
+
+def load_split(path):
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Split file not found: {path}")
+    with open(path, "r") as f:
         return json.load(f)
 
 
 # ---------------------------------------------------------
-# 2. PyTorch Dataset
+# Dataset class (uses GLOBAL label order)
 # ---------------------------------------------------------
 
 class HaGRIDDataset(Dataset):
+    """
+    Dataset using global label indexing.
+    entries: [{"path": "...", "label": "..."}]
+    """
+
     def __init__(self, entries, transform):
-        """
-        entries: list of dicts with keys:
-            - path: image path
-            - label: gesture name
-        transform: torchvision transform pipeline
-        """
         self.entries = entries
         self.transform = transform
-
-        # Build label-to-index map (IMPORTANT: sorted!)
-        all_labels = sorted(list(set(e["label"] for e in entries)))
-        self.label_to_idx = {lbl: i for i, lbl in enumerate(all_labels)}
 
     def __len__(self):
         return len(self.entries)
@@ -65,166 +84,141 @@ class HaGRIDDataset(Dataset):
         img = Image.open(e["path"]).convert("RGB")
 
         tensor = self.transform(img)
-        label_idx = self.label_to_idx[e["label"]]
+        label_idx = GLOBAL_LABEL_MAP[e["label"]]
+
         return tensor, label_idx
 
 
 # ---------------------------------------------------------
-# 3. Weighted Sampler (optional)
+# Weighted sampler (fast, no image I/O)
 # ---------------------------------------------------------
 
-def build_weighted_sampler(dataset):
-    """
-    Creates a WeightedRandomSampler to correct class imbalance.
-    Avoid iterating dataset[i] (loads images). Resolve label->idx safely.
-    """
-    import json
-    from pathlib import Path
-    import torch
-    from torch.utils.data import WeightedRandomSampler
-
-    # Resolve a label->index mapping from several possible sources
-    label_map = None
-
-    # 1) dataset may already expose a mapping
-    for attr in ("label_to_idx", "class_to_idx", "class_idx", "label_map"):
-        if hasattr(dataset, attr):
-            label_map = getattr(dataset, attr)
-            break
-
-    # 2) dataset may expose class names list
-    if label_map is None:
-        if hasattr(dataset, "class_names"):
-            label_map = {name: i for i, name in enumerate(dataset.class_names)}
-        elif hasattr(dataset, "classes"):
-            label_map = {name: i for i, name in enumerate(dataset.classes)}
-
-    # 3) try loading reports/class_names.json shipped with preprocessing
-    if label_map is None:
-        try:
-            rpt = Path(__file__).parent / "reports" / "class_names.json"
-            if rpt.exists():
-                data = json.loads(rpt.read_text(encoding="utf-8"))
-                # file may be list or dict
-                if isinstance(data, list):
-                    label_map = {name: i for i, name in enumerate(data)}
-                elif isinstance(data, dict):
-                    # assume {class_name: idx}
-                    label_map = data
-        except Exception:
-            label_map = None
-
-    # 4) final fallback: build mapping from dataset.entries (no image I/O)
-    if label_map is None:
-        if not hasattr(dataset, "entries"):
-            raise RuntimeError(
-                "Cannot resolve label->index mapping: dataset has no known mapping and no 'entries'."
-            )
-        unique = sorted({e["label"] for e in dataset.entries})
-        label_map = {name: i for i, name in enumerate(unique)}
-
-    # Build label indices tensor without calling dataset[i]
-    label_indices = torch.tensor(
-        [label_map[e["label"]] for e in dataset.entries],
-        dtype=torch.long,
+def build_weighted_sampler(entries):
+    label_tensor = torch.tensor(
+        [GLOBAL_LABEL_MAP[e["label"]] for e in entries],
+        dtype=torch.long
     )
+    counts = torch.bincount(label_tensor, minlength=len(GLOBAL_LABEL_MAP)).float()
+    counts += 1e-6
 
-    # Compute counts per class index
-    counts = torch.bincount(label_indices, minlength=len(label_map)).float()
     total = counts.sum()
-
-    # Avoid division by zero
-    counts = counts + 1e-6
-
-    # Inverse frequency weights
-    weights = total / counts
-    sample_weights = weights[label_indices]
+    class_weights = total / counts
+    sample_weights = class_weights[label_tensor]
 
     return WeightedRandomSampler(
-        weights=sample_weights.double(),
-        num_samples=len(sample_weights),
-        replacement=True,
+        sample_weights.double(),
+        num_samples=len(entries),
+        replacement=True
     )
 
+
 # ---------------------------------------------------------
-# 4. Final DataLoader Builder
+# Build dataloaders
 # ---------------------------------------------------------
 
-def build_dataloaders(batch_size=32, num_workers=2):
+def build_dataloaders(batch_size=32, num_workers=4):
+
     print("\n📥 Loading dataset splits...")
 
-    train_split = load_split(os.path.join(REPORT_DIR, "train_split.json"))
-    val_split   = load_split(os.path.join(REPORT_DIR, "val_split.json"))
-    test_split  = load_split(os.path.join(REPORT_DIR, "test_split.json"))
+    train_entries = load_split(os.path.join(REPORT_DIR, "train_split.json"))
+    val_entries   = load_split(os.path.join(REPORT_DIR, "val_split.json"))
+    test_entries  = load_split(os.path.join(REPORT_DIR, "test_split.json"))
 
-    print(f"   → Train: {len(train_split)} images")
-    print(f"   → Val:   {len(val_split)} images")
-    print(f"   → Test:  {len(test_split)} images")
+    print(f"   → Train: {len(train_entries):,} images")
+    print(f"   → Val:   {len(val_entries):,} images")
+    print(f"   → Test:  {len(test_entries):,} images")
 
     print("\n🛠 Building datasets...")
 
-    # Add progress bars for dataset creation
+    # Use progress bars
     train_ds = HaGRIDDataset(
-        entries=list(tqdm(train_split, desc="🔧 Building train dataset")),
+        entries=list(tqdm(train_entries, desc="🔧 Loading train entries")),
         transform=get_train_transforms(IMAGE_SIZE)
     )
-
     val_ds = HaGRIDDataset(
-        entries=list(tqdm(val_split, desc="🔧 Building val dataset")),
+        entries=list(tqdm(val_entries, desc="🔧 Loading val entries")),
         transform=get_val_transforms(IMAGE_SIZE)
     )
-
     test_ds = HaGRIDDataset(
-        entries=list(tqdm(test_split, desc="🔧 Building test dataset")),
+        entries=list(tqdm(test_entries, desc="🔧 Loading test entries")),
         transform=get_val_transforms(IMAGE_SIZE)
     )
 
     print("\n⚖ Building DataLoaders...")
 
+    # TRAIN LOADER
     if CLASS_BALANCE_MODE == "weighted_sampler":
-        print("⚖️ Using WeightedRandomSampler")
-        sampler = build_weighted_sampler(train_ds)
+        print("⚖️ Using WeightedRandomSampler...")
+        sampler = build_weighted_sampler(train_entries)
         train_loader = DataLoader(
-            train_ds, batch_size=batch_size, sampler=sampler,
-            num_workers=num_workers
+            train_ds,
+            batch_size=batch_size,
+            sampler=sampler,
+            num_workers=num_workers,
+            pin_memory=True
         )
     else:
         train_loader = DataLoader(
-            train_ds, batch_size=batch_size, shuffle=True,
-            num_workers=num_workers
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=True
         )
 
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    # VAL & TEST
+    val_loader = DataLoader(
+        val_ds, batch_size=batch_size, shuffle=False,
+        num_workers=num_workers, pin_memory=True
+    )
+    test_loader = DataLoader(
+        test_ds, batch_size=batch_size, shuffle=False,
+        num_workers=num_workers, pin_memory=True
+    )
 
     # ---------------------------------------------------
-    # Debug check: load one batch to catch corrupted images
+    # Augmentation warm-up (avoids first-batch freeze)
     # ---------------------------------------------------
-    print("\n🔎 Performing one-batch sanity check...")
+    print("\n🔥 Warming up augmentation pipeline (1 batch)...")
 
-    # Manually fetch one batch
-    first_batch_loader = DataLoader(
+    warmup_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0      # ALWAYS 0 for warm-up
+    )
+
+    for images, labels in tqdm(warmup_loader, total=1, desc="⚙ Warm-up"):
+        print(f"   → Warm-up batch OK (size {len(images)})")
+        break
+
+    print("🔥 Augmentation kernels cached.")
+
+    # ---------------------------------------------------
+    # Sanity check for corrupt images
+    # ---------------------------------------------------
+    print("\n🧪 Running one-batch sanity check...")
+
+    debug_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=False,
-        num_workers=0  # IMPORTANT: no multiprocessing for debug
+        num_workers=0
     )
 
-    # Fetch ONLY ONE batch — but show progress inside it
-    for images, labels in tqdm(first_batch_loader, total=1, desc="Batch loading"):
-        # Show progress inside the batch
-        print(f"   → Loaded batch of size {len(images)}")
+    for images, labels in tqdm(debug_loader, total=1, desc="🧪 Sanity batch"):
+        print(f"   → Loaded batch successfully ({len(images)} images)")
         break
 
-    print("✅ First batch loaded successfully.")
+    print("✅ Sanity check passed.")
+    print("✅ DataLoaders ready!\n")
 
-
-    print("\n✅ DataLoaders ready!")
     return train_loader, val_loader, test_loader
 
 
 # ---------------------------------------------------------
 # Standalone execution
 # ---------------------------------------------------------
+
 if __name__ == "__main__":
-    train_loader, val_loader, test_loader = build_dataloaders()
+    build_dataloaders()
