@@ -185,6 +185,7 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
     system_is_muted = False
     last_audio_gesture = None  # for the two_up → mute sequence
     mute_confidence_start_time = None  # when mute first reached 100% confidence
+    mute_has_triggered = False  # track if mute action has been triggered for current hold
     MUTE_CONFIDENCE_THRESHOLD = 1.0  # 100% confidence required
     MUTE_HOLD_TIME = 1.0  # seconds at 100% before muting
 
@@ -260,42 +261,46 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
         # -----------------------------
         current_time = time.time()
 
+        # Handle two_up gesture (must be checked before mute)
+        if gesture == "two_up" and gesture != last_audio_gesture:
+            print("✌️ TWO_UP detected → next MUTE = UNMUTE")
+            last_audio_gesture = gesture
+
+        # Handle mute gesture with 1-second hold requirement
         if gesture == "mute" and smooth_conf >= MUTE_CONFIDENCE_THRESHOLD:
             # Mute gesture detected at 100% confidence
             if mute_confidence_start_time is None:
                 # First time reaching 100% - start timer
                 mute_confidence_start_time = current_time
+                mute_has_triggered = False
             else:
                 # Check if we've been at 100% for 1 second
                 elapsed = current_time - mute_confidence_start_time
-                if elapsed >= MUTE_HOLD_TIME:
-                    # Only trigger if gesture changed or we haven't muted yet
-                    if gesture != last_audio_gesture or not system_is_muted:
-                        if system_is_muted:
-                            # Only unmute if two_up came BEFORE this mute
-                            if last_audio_gesture == "two_up":
-                                unmute_system()
-                                system_is_muted = False
-                                print("🔊 two_up → mute → UNMUTE")
-                            else:
-                                print("🔇 Already muted (ignored)")
+                if elapsed >= MUTE_HOLD_TIME and not mute_has_triggered:
+                    # Trigger mute/unmute action
+                    mute_has_triggered = True
+                    
+                    if system_is_muted:
+                        # Only unmute if two_up came BEFORE this mute
+                        if last_audio_gesture == "two_up":
+                            unmute_system()
+                            system_is_muted = False
+                            print("🔊 two_up → mute → UNMUTE")
                         else:
-                            mute_system()
-                            system_is_muted = True
-                            print("🔇 MUTED")
-                        # Reset timer after action
-                        mute_confidence_start_time = None
+                            print("🔇 Already muted (ignored)")
+                    else:
+                        mute_system()
+                        system_is_muted = True
+                        print("🔇 MUTED")
         else:
             # Not mute gesture or confidence dropped below 100% - reset timer
             if mute_confidence_start_time is not None:
                 mute_confidence_start_time = None
+                mute_has_triggered = False
 
-        # Handle two_up gesture
-        if gesture == "two_up" and gesture != last_audio_gesture:
-            print("✌️ TWO_UP detected → next MUTE = UNMUTE")
-
-        # Update gesture memory
-        last_audio_gesture = gesture
+        # Update gesture memory (only if not mute, since mute is handled above)
+        if gesture != "mute":
+            last_audio_gesture = gesture
 
 
         # -----------------------------
