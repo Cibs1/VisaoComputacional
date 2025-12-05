@@ -28,7 +28,7 @@ from preprocessing.transform_config import (
     REPORT_DIR
 )
 
-from preprocessing.augmentations2 import (
+from preprocessing.augmentations import (
     get_train_transforms,
     get_val_transforms
 )
