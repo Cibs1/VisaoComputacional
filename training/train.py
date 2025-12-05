@@ -56,18 +56,33 @@ NUM_CLASSES = len(GLOBAL_CLASS_NAMES)
 
 
 # -----------------------------------------------------------
-# MODEL CREATION — EfficientNet-B2 (head-only training)
+# MODEL CREATION — EfficientNet-B2 (partial fine-tuning)
 # -----------------------------------------------------------
+# Number of feature blocks to UNFREEZE from the end
+# EfficientNet-B2 has features[0:9], we unfreeze the last 4 blocks (5,6,7,8)
+UNFREEZE_FROM_BLOCK = 5  # Unfreeze features[5], features[6], features[7], features[8]
+
 def create_model(num_classes=NUM_CLASSES):
     model = efficientnet_b2(weights=EfficientNet_B2_Weights.IMAGENET1K_V1)
 
-    # Freeze feature extractor
-    for param in model.features.parameters():
-        param.requires_grad = False
+    # Freeze early layers (stem + first blocks) - generic features
+    for i, block in enumerate(model.features):
+        if i < UNFREEZE_FROM_BLOCK:
+            for param in block.parameters():
+                param.requires_grad = False
+        else:
+            # Unfreeze later blocks - task-specific features
+            for param in block.parameters():
+                param.requires_grad = True
 
     # Replace classification head
     in_features = model.classifier[1].in_features
     model.classifier[1] = nn.Linear(in_features, num_classes)
+
+    # Print what's frozen/unfrozen
+    frozen = sum(1 for p in model.parameters() if not p.requires_grad)
+    trainable = sum(1 for p in model.parameters() if p.requires_grad)
+    print(f"📊 Model: {frozen} frozen params, {trainable} trainable params")
 
     return model
 
@@ -186,7 +201,20 @@ def save_resume_checkpoint(model, optimizer, scheduler, scaler, epoch, best_val_
 def train_model(train_loader, val_loader, class_names):
 
     model = create_model(len(class_names)).to(DEVICE)
-    optimizer = optim.Adam(model.classifier.parameters(), lr=LEARNING_RATE)  # head only
+    
+    # Discriminative learning rates:
+    # - Backbone (unfrozen blocks): lower LR to preserve pretrained features
+    # - Classifier head: higher LR for faster adaptation
+    backbone_params = [p for p in model.features.parameters() if p.requires_grad]
+    head_params = list(model.classifier.parameters())
+    
+    optimizer = optim.Adam([
+        {"params": backbone_params, "lr": LEARNING_RATE * 0.1},  # 10x lower for backbone
+        {"params": head_params, "lr": LEARNING_RATE}             # full LR for head
+    ])
+    
+    print(f"🎯 Optimizer: backbone LR={LEARNING_RATE*0.1:.0e}, head LR={LEARNING_RATE:.0e}")
+    
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=5, gamma=0.5)
     criterion = nn.CrossEntropyLoss()
     scaler = GradScaler(enabled=USE_AMP)
