@@ -53,7 +53,7 @@ assert abs((TRAIN_SPLIT + VAL_SPLIT + TEST_SPLIT) - 1.0) < 1e-6, \
 # 3. IMAGE SIZE
 # ---------------------------------------
 
-IMAGE_SIZE = 224  # Standard for MobileNetV2, EfficientNet, ResNet
+IMAGE_SIZE = 260  # Standard for EfficientNet
 
 # ---------------------------------------
 # 4. NORMALIZATION CONSTANTS (ImageNet)

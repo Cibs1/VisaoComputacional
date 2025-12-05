@@ -31,7 +31,7 @@ def preprocess_hagrid():
     builder.inspector.export_report(dataset_report_path)
 
     # STEP 2 — image quality filtering
-    builder.filter_by_quality()
+    #builder.filter_by_quality()
 
     # STEP 3 — class balancing (oversampling or none, sampler later)
     builder.balance_classes()

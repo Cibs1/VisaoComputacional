@@ -3,7 +3,9 @@ beforeModel/venv/
 */venv/
 myenv/
 __pycache__/
-
+training/logs/*
+training/checkpoints/*
+preprocessing/reports/*
 *.pkl
 *.pt
 *.onnx
