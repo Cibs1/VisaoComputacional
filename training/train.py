@@ -11,12 +11,6 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 from torchvision.models import efficientnet_b2, EfficientNet_B2_Weights
 import numpy as np
-from sklearn.metrics import confusion_matrix, classification_report
-import matplotlib.pyplot as plt
-import seaborn as sns
-from reportlab.lib.pagesizes import letter
-from reportlab.pdfgen import canvas
-
 
 from sklearn.metrics import (
     f1_score,
@@ -27,6 +21,15 @@ from sklearn.metrics import (
 from preprocessing.dataloader_builder import build_dataloaders
 from preprocessing.transform_config import REPORT_DIR
 
+from training.history_utils import save_all_history_plots
+from training.eval_utils import (
+    save_confusion_matrix,
+    save_classification_report_pdf,
+    plot_roc_curves,
+    plot_pr_curves,
+    plot_calibration_curve,
+    save_misclassified_examples_grid,
+)
 
 # -----------------------------------------------------------
 # CONFIGURATION
@@ -41,6 +44,8 @@ RESUME_CKPT = os.path.join(SAVE_DIR, "resume_checkpoint.pth")
 
 USE_AMP = True
 GRAD_ACCUM_STEPS = 1
+
+REPORT_DIR_OUT = os.path.join("training", "reports")
 
 
 # -----------------------------------------------------------
@@ -153,11 +158,12 @@ def validate(model, loader, criterion, epoch):
     bal_acc = balanced_accuracy_score(y_true, y_pred)
 
     try:
-        auc = roc_auc_score(y_true, y_score, multi_class="ovr")
-    except:
-        auc = float("nan")
+        auc_val = roc_auc_score(y_true, y_score, multi_class="ovr")
+    except Exception:
+        auc_val = float("nan")
 
-    return total_loss / len(loader.dataset), acc, f1, bal_acc, auc
+    avg_loss = total_loss / len(loader.dataset)
+    return avg_loss, acc, f1, bal_acc, auc_val
 
 
 # -----------------------------------------------------------
@@ -194,6 +200,17 @@ def train_model(train_loader, val_loader, class_names):
     start_epoch = 1
     best_val_acc = 0.0
 
+    # history for plots
+    history = {
+        "train_loss": [],
+        "val_loss": [],
+        "train_acc": [],
+        "val_acc": [],
+        "val_f1": [],
+        "val_balacc": [],
+        "val_auc": []
+    }
+
     # Optional resume
     if os.path.exists(RESUME_CKPT):
         print("\n🟡 Found resume checkpoint!")
@@ -216,6 +233,7 @@ def train_model(train_loader, val_loader, class_names):
 
     writer = SummaryWriter(log_dir="training/logs")
     os.makedirs(SAVE_DIR, exist_ok=True)
+    os.makedirs(REPORT_DIR_OUT, exist_ok=True)
 
     # Training loop
     for epoch in range(start_epoch, EPOCHS + 1):
@@ -230,6 +248,18 @@ def train_model(train_loader, val_loader, class_names):
 
         scheduler.step()
 
+        # Store in history
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+        history["train_acc"].append(train_acc)
+        history["val_acc"].append(val_acc)
+        history["val_f1"].append(val_f1)
+        history["val_balacc"].append(val_balacc)
+        history["val_auc"].append(val_auc)
+
+        epoch_time = time.time() - epoch_start
+        eta = (EPOCHS - epoch) * epoch_time
+
         print(f"\n🧪 Epoch {epoch}/{EPOCHS}")
         print(f"   Train Loss: {train_loss:.4f} | Train Acc: {train_acc:.4f}")
         print(f"   Val Loss:   {val_loss:.4f}")
@@ -237,12 +267,17 @@ def train_model(train_loader, val_loader, class_names):
         print(f"   Val F1:     {val_f1:.4f}")
         print(f"   BalancedAcc:{val_balacc:.4f}")
         print(f"   AUC-OVR:    {val_auc:.4f}")
+        print(f"⏱ Epoch time: {epoch_time/60:.2f} min | ETA: {eta/60:.1f} min")
 
         # Tensorboard logging
-        writer.add_scalar("Val/Acc", val_acc, epoch)
+        writer.add_scalar("Loss/Train", train_loss, epoch)
+        writer.add_scalar("Loss/Val", val_loss, epoch)
+        writer.add_scalar("Accuracy/Train", train_acc, epoch)
+        writer.add_scalar("Accuracy/Val", val_acc, epoch)
         writer.add_scalar("Val/F1", val_f1, epoch)
         writer.add_scalar("Val/BalancedAcc", val_balacc, epoch)
         writer.add_scalar("Val/AUC", val_auc, epoch)
+        writer.add_scalar("LR", optimizer.param_groups[0]["lr"], epoch)
 
         # best model update
         if val_acc > best_val_acc:
@@ -258,60 +293,23 @@ def train_model(train_loader, val_loader, class_names):
     writer.close()
     print("\n🎉 Training complete!")
 
-def save_confusion_matrix(y_true, y_pred, class_names, out_path):
-    cm = confusion_matrix(y_true, y_pred)
+    # Save training curves
+    save_all_history_plots(history, REPORT_DIR_OUT)
 
-    plt.figure(figsize=(14, 12))
-    sns.heatmap(
-        cm,
-        annot=False,
-        cmap="Blues",
-        xticklabels=class_names,
-        yticklabels=class_names
-    )
-    plt.xlabel("Predicted")
-    plt.ylabel("True")
-    plt.title("Confusion Matrix")
+    return model, history
 
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=300)
-    plt.close()
-    print(f"📊 Saved confusion matrix → {out_path}")
-
-def save_classification_report_pdf(y_true, y_pred, class_names, out_pdf_path):
-    report = classification_report(
-        y_true, y_pred, target_names=class_names, digits=4
-    )
-
-    c = canvas.Canvas(out_pdf_path, pagesize=letter)
-    width, height = letter
-
-    text = c.beginText(40, height - 40)
-    text.setFont("Helvetica", 10)
-
-    text.textLine("Classification Report")
-    text.textLine("----------------------------------------")
-    for line in report.split("\n"):
-        text.textLine(line)
-
-    c.drawText(text)
-    c.save()
-
-    print(f"📄 Saved classification report PDF → {out_pdf_path}")
 
 # -----------------------------------------------------------
 # ENTRY POINT
 # -----------------------------------------------------------
 if __name__ == "__main__":
-    import numpy as np
-
     print("🚀 Building DataLoaders...")
     train_loader, val_loader, test_loader = build_dataloaders(
         batch_size=BATCH_SIZE, num_workers=4
     )
 
     print("📚 Classes loaded:", len(GLOBAL_CLASS_NAMES))
-    train_model(train_loader, val_loader, GLOBAL_CLASS_NAMES)
+    final_model, history = train_model(train_loader, val_loader, GLOBAL_CLASS_NAMES)
 
     # ============================================================
     # FINAL TEST EVALUATION + REPORT GENERATION
@@ -346,33 +344,40 @@ if __name__ == "__main__":
 
     y_true = np.array(true_labels)
     y_pred = np.array(pred_labels)
+    y_score = np.array(pred_probs)
 
-    # Metrics here (optional; you already print them earlier)
+    # Metrics here
     acc = (y_true == y_pred).mean()
     f1 = f1_score(y_true, y_pred, average="macro")
     balacc = balanced_accuracy_score(y_true, y_pred)
     try:
-        auc = roc_auc_score(y_true, np.array(pred_probs), multi_class="ovr")
-    except:
-        auc = float("nan")
+        auc_test = roc_auc_score(y_true, y_score, multi_class="ovr")
+    except Exception:
+        auc_test = float("nan")
 
     print("\n📊 FINAL TEST METRICS")
     print(f"  ACC = {acc:.4f}")
     print(f"  F1 = {f1:.4f}")
     print(f"  Balanced Acc = {balacc:.4f}")
-    print(f"  AUC = {auc:.4f}")
+    print(f"  AUC = {auc_test:.4f}")
 
     # -----------------------------
     # SAVE REPORTS
     # -----------------------------
-    REPORT_DIR_OUT = os.path.join("training", "reports")
     os.makedirs(REPORT_DIR_OUT, exist_ok=True)
 
     cm_path = os.path.join(REPORT_DIR_OUT, "confusion_matrix.png")
     pdf_path = os.path.join(REPORT_DIR_OUT, "classification_report.pdf")
+    roc_path = os.path.join(REPORT_DIR_OUT, "roc_curves.png")
+    pr_path = os.path.join(REPORT_DIR_OUT, "pr_curves.png")
+    calib_path = os.path.join(REPORT_DIR_OUT, "calibration_curve.png")
+    miscl_path = os.path.join(REPORT_DIR_OUT, "misclassified_examples.png")
 
     save_confusion_matrix(y_true, y_pred, GLOBAL_CLASS_NAMES, cm_path)
     save_classification_report_pdf(y_true, y_pred, GLOBAL_CLASS_NAMES, pdf_path)
+    plot_roc_curves(y_true, y_score, GLOBAL_CLASS_NAMES, roc_path, max_classes_to_plot=10)
+    plot_pr_curves(y_true, y_score, GLOBAL_CLASS_NAMES, pr_path, max_classes_to_plot=10)
+    plot_calibration_curve(y_true, y_score, calib_path)
+    save_misclassified_examples_grid(final_model, test_loader, GLOBAL_CLASS_NAMES, DEVICE, miscl_path)
 
     print("\n✅ Reports generated successfully!")
-
