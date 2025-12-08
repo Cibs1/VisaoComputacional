@@ -2,8 +2,6 @@ import platform
 import pyautogui
 import time
 import subprocess
-import win32gui
-import win32con
 
 # Platform-specific imports
 win32gui = None
@@ -156,6 +154,27 @@ def move_window(x, y):
         pass  # Not implemented for other platforms
 
 def minimize_window():
-    hwnd = win32gui.GetForegroundWindow()
-    if hwnd:
-        win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+    """Minimize the active window (cross-platform)."""
+    if platform.system() == "Windows":
+        if win32gui is None:
+            print("⚠️  Window control not available. Install pywin32: pip install pywin32")
+            return
+        hwnd = win32gui.GetForegroundWindow()
+        if hwnd:
+            win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+    elif platform.system() == "Darwin":  # macOS
+        script = '''
+        tell application "System Events"
+            set frontApp to first application process whose frontmost is true
+            tell frontApp
+                try
+                    set miniaturized of window 1 to true
+                on error
+                    keystroke "m" using {command down}
+                end try
+            end tell
+        end tell
+        '''
+        subprocess.run(["osascript", "-e", script], check=False, capture_output=True)
+    else:
+        print(f"⚠️  Window minimize not implemented for {platform.system()}")

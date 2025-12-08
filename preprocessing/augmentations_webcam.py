@@ -58,11 +58,11 @@ class RandomGamma:
 # ------------------------------------------------------------
 class AddGaussianNoise(torch.nn.Module):
     """
-    PIL-based Gaussian noise.
+    Tensor-based Gaussian noise.
 
     Ensures:
-    - Input: PIL.Image
-    - Output: PIL.Image
+    - Input: torch.Tensor (C, H, W)
+    - Output: torch.Tensor (C, H, W)
     """
     def __init__(self, mean=0.0, std=0.03, p=0.4):
         super().__init__()
@@ -70,28 +70,33 @@ class AddGaussianNoise(torch.nn.Module):
         self.std = std
         self.p = p
 
-    def forward(self, img):
+    def forward(self, x):
         if random.random() > self.p:
-            return img
+            return x
 
-        # Convert to numpy
-        if isinstance(img, Image.Image):
-            img_np = np.array(img)
-        else:
-            raise TypeError("AddGaussianNoise expects PIL.Image before ToTensor()")
-
-        img_np = img_np.astype(np.float32) / 255.0
-        noise = np.random.normal(self.mean, self.std, img_np.shape)
-        noisy = np.clip(img_np + noise, 0.0, 1.0)
-
-        noisy_uint8 = (noisy * 255).astype(np.uint8)
-        return Image.fromarray(noisy_uint8)
+        # Expects tensor input (after ToTensor)
+        if torch.is_tensor(x):
+            noise = torch.randn_like(x) * self.std + self.mean
+            return torch.clamp(x + noise, 0.0, 1.0)
+        
+        # Fallback for PIL (shouldn't happen in normal pipeline)
+        if isinstance(x, Image.Image):
+            x = F.to_tensor(x)
+            noise = torch.randn_like(x) * self.std + self.mean
+            return torch.clamp(x + noise, 0.0, 1.0)
+        
+        return x
 
 
 # ------------------------------------------------------------
 # 3. RANDOM OCCLUSION (small blocks)
 # ------------------------------------------------------------
 class RandomOcclusion:
+    """
+    Adds random rectangular occlusions to image.
+    Input: PIL Image
+    Output: PIL Image
+    """
     def __init__(self, p=0.3, max_patches=2):
         self.p = p
         self.max_patches = max_patches
@@ -113,8 +118,7 @@ class RandomOcclusion:
             color = random.randint(0, 255)
             img_np[y1:y1 + box_h, x1:x1 + box_w] = color
 
-        img = Image.fromarray(img_np)
-        return F.to_tensor(img)
+        return Image.fromarray(img_np)  # Return PIL, not tensor
 
 
 # ------------------------------------------------------------
