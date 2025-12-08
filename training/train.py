@@ -36,7 +36,7 @@ from training.eval_utils import (
 # -----------------------------------------------------------
 IMAGE_SIZE = 260
 BATCH_SIZE = 32
-EPOCHS = 15
+EPOCHS = 10
 LEARNING_RATE = 1e-4
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SAVE_DIR = "training/checkpoints"

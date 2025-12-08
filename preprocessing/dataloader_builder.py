@@ -28,7 +28,7 @@ from preprocessing.transform_config import (
     REPORT_DIR
 )
 
-from preprocessing.augmentations2 import (
+from preprocessing.augmentations_webcam import (
     get_train_transforms,
     get_val_transforms
 )
@@ -130,10 +130,12 @@ def build_dataloaders(batch_size=32, num_workers=4):
 
     print("\n🛠 Building datasets...")
 
+    BACKGROUND_DIR = os.path.join("data", "backgrounds")  # change path if you want
+
     # Use progress bars
     train_ds = HaGRIDDataset(
         entries=list(tqdm(train_entries, desc="🔧 Loading train entries")),
-        transform=get_train_transforms(IMAGE_SIZE)
+        transform=get_train_transforms(IMAGE_SIZE, background_dir=BACKGROUND_DIR)
     )
     val_ds = HaGRIDDataset(
         entries=list(tqdm(val_entries, desc="🔧 Loading val entries")),

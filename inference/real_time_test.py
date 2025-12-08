@@ -13,6 +13,9 @@ Real-Time Hand Gesture Recognition (EfficientNet-B2)
       grip        : window drag
       mute        : mute after 1s hold
       two_up+mute : unmute
+      stop + stop_inverted : ALT+TAB cycling
+      take_picture : screenshot
+      little_finger: minimize window
 """
 
 import os
@@ -20,6 +23,7 @@ import sys
 import argparse
 import time
 from collections import deque
+from datetime import datetime
 
 import cv2
 import torch
@@ -36,9 +40,9 @@ if PROJECT_ROOT not in sys.path:
 
 from controller.os_control import (
     move_cursor, left_click, maximize_window, restore_window,
-    mute_system, unmute_system, move_window, get_window_position
+    mute_system, unmute_system, move_window, get_window_position,
+    minimize_window
 )
-
 from tracking.hand_tracker_thread import HandTrackerThread
 
 
@@ -90,6 +94,7 @@ def load_model(ckpt_path, device):
 
     print("✅ Loaded EfficientNet-B2")
     print("Classes:", len(class_names))
+    print("Labels:", ", ".join(class_names))
     return model, class_names
 
 
@@ -117,7 +122,7 @@ class PredictionSmoother:
 # ----------------------------------------------------------
 # Overlay UI
 # ----------------------------------------------------------
-def draw_ui(frame, gesture, conf, fps):
+def draw_ui(frame, gesture_ui, conf, fps):
     h, w = frame.shape[:2]
 
     overlay = frame.copy()
@@ -125,7 +130,7 @@ def draw_ui(frame, gesture, conf, fps):
     frame = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
 
     color = (0, 255, 0) if conf > 0.6 else (0, 255, 255) if conf > 0.4 else (0, 0, 255)
-    text = gesture if gesture else "No Gesture"
+    text = gesture_ui if gesture_ui else "No Gesture"
 
     cv2.putText(frame, text, (20, 50),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.5, color, 3)
@@ -138,7 +143,6 @@ def draw_ui(frame, gesture, conf, fps):
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
     return frame
-
 
 # ----------------------------------------------------------
 # MAIN LOOP
@@ -165,14 +169,14 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-    last_gesture = None
+    last_gesture_ui = None
     window_is_maximized = False
 
     mute_start = None
     mute_triggered = False
     system_is_muted = False
     last_audio_gesture = None
-    
+
     drag_mode = False
     drag_start_x = None
     drag_start_y = None
@@ -181,6 +185,19 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
 
     cursor_sx = cursor_sy = 0
     last_click_time = 0
+
+    # ALT+TAB switching
+    alt_tab_mode = False
+    stop_timestamp = None
+    last_tab_time = 0
+    TAB_INTERVAL = 0.75
+    STOP_TOLERANCE = 1.5
+
+    # Screenshot control
+    last_screenshot_time = 0
+    SCREENSHOT_COOLDOWN = 2.0   # seconds
+
+    grip_timeout_until = 0
 
     fps_history = deque(maxlen=30)
 
@@ -198,16 +215,34 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
         # Update tracker
         hand_tracker.update_frame(frame)
 
-        # Use cropped hand for inference
-        #crop = frame
-        #bbox = hand_tracker.get_bbox()
-        #if bbox:
-        #    x0, y0, x1, y1 = bbox
-        #    if x1 > x0 and y1 > y0:
-        #        crop = frame[y0:y1, x0:x1]
-        
-        # DO NOT CROP — EfficientNet was trained on full-frame images
-        crop=frame
+        # ----------------------------------------------------------
+        # If MediaPipe sees NO HAND → override with no_gesture
+        # ----------------------------------------------------------
+        if (
+            hand_tracker.get_fingertip() is None
+            and hand_tracker.get_hand_center() is None
+        ):
+            gesture_ui = "no_gesture"
+            conf = 1.0
+
+            # Reset gesture state to avoid ghost transitions
+            last_gesture_ui = gesture_ui
+
+            # Draw UI and skip inference this frame
+            fps = 1.0 / (time.time() - t0)
+            fps_history.append(fps)
+            avg_fps = np.mean(fps_history)
+
+            ui = draw_ui(frame, gesture_ui, conf, avg_fps)
+            cv2.imshow("EfficientNet-B2 Gesture Control", ui)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+
+            continue  # ⛔ skip the NN
+
+        # EfficientNet was trained on full frame, so don't crop
+        crop = frame
 
         # EfficientNet-B2 inference
         with torch.no_grad():
@@ -215,42 +250,60 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
             logits = model(img)
             probs = torch.softmax(logits, dim=1)
 
+        # RAW prediction (per frame)
         pred_idx = probs.argmax(1).item()
-        smoother.add(pred_idx)
+        raw_gesture = class_names[pred_idx]
 
+        # Smooth prediction for UI / stable triggers
+        smoother.add(pred_idx)
         smooth_idx = smoother.get()
+
         if smooth_idx is None:
-            gesture = None
-            conf = 0
+            gesture_ui = None
+            conf = 0.0
         else:
-            gesture = class_names[smooth_idx]
+            gesture_ui = class_names[smooth_idx]
             conf = smoother.confidence(smooth_idx)
 
+        now = time.time()
+
+        # ----------------------------------------------------------
+        # GRIP TIMEOUT: block all gestures except GRIP
+        # ----------------------------------------------------------
+        if now < grip_timeout_until:
+            if gesture_ui != "grip":
+                # Ignore this gesture completely
+                # Debug print optional:
+                # print(f"Ignored {gesture}, still in grip timeout")
+                gesture_ui = "no_gesture"
+                conf = 0
+            # If gesture == "grip", allow it normally
+
         # ------------------------------------------------------
-        # WINDOW CONTROL (same logic)
+        # WINDOW CONTROL (uses SMOOTHED gestures)
         # ------------------------------------------------------
-        if last_gesture and gesture != last_gesture:
-            if last_gesture == "fist" and gesture == "palm":
+        if last_gesture_ui and gesture_ui != last_gesture_ui:
+            if last_gesture_ui == "fist" and gesture_ui == "palm":
                 if not window_is_maximized:
                     maximize_window()
-                    print("🖐️ MAXIMIZE")
+                    print("🖐️ MAXIMIZE (fist→palm)")
                     window_is_maximized = True
 
-            if last_gesture == "palm" and gesture == "fist":
+            if last_gesture_ui == "palm" and gesture_ui == "fist":
                 if window_is_maximized:
                     restore_window()
-                    print("✊ RESTORE")
+                    print("✊ RESTORE (palm→fist)")
                     window_is_maximized = False
 
         # ------------------------------------------------------
-        # AUDIO CONTROL WITH HOLD-DELAY MUTE
+        # AUDIO CONTROL WITH HOLD-DELAY MUTE (SMOOTHED)
         # ------------------------------------------------------
         now = time.time()
 
-        if gesture == "two_up":
+        if gesture_ui == "two_up":
             last_audio_gesture = "two_up"
 
-        if gesture == "mute" and conf >= 1.0:
+        if gesture_ui == "mute" and conf >= 1.0:
             if mute_start is None:
                 mute_start = now
                 mute_triggered = False
@@ -271,9 +324,9 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
             mute_triggered = False
 
         # ------------------------------------------------------
-        # CURSOR CONTROL (gesture = "one")
+        # CURSOR CONTROL (uses RAW gesture = "one")
         # ------------------------------------------------------
-        if gesture == "one":
+        if raw_gesture == "one":
             pos = hand_tracker.get_fingertip()
             if pos:
                 x, y = pos
@@ -289,25 +342,24 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
                 move_cursor(int(cursor_sx), int(cursor_sy))
 
         # ------------------------------------------------------
-        # CLICK CONTROL (point)
+        # CLICK CONTROL (point) — can stay on SMOOTHED gesture
         # ------------------------------------------------------
-        if gesture == "point":
+        if gesture_ui == "point":
             if time.time() - last_click_time >= 0.8:
                 left_click()
                 print("🖱 CLICK")
                 last_click_time = time.time()
 
         # ------------------------------------------------------
-        # Window Dragging (GRIP)
+        # Window Dragging (uses RAW gesture "grip")
         # ------------------------------------------------------
-        if gesture == "grip":
+        if raw_gesture == "grip":
             center = hand_tracker.get_hand_center()
             if center:
                 cx, cy = center
                 sw, sh = pyautogui.size()
                 fw, fh = frame.shape[1], frame.shape[0]
 
-                # Normalize
                 nx = (cx / fw) * sw
                 ny = (cy / fh) * sh
 
@@ -319,18 +371,85 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
 
                     if win_pos:
                         window_start_x, window_start_y = win_pos
-                        print("✊ GRIP STARTED")
+                        print("✊ GRIP STARTED @", window_start_x, window_start_y)
                     else:
                         drag_mode = False
                 else:
                     dx = nx - drag_start_x
                     dy = ny - drag_start_y
-                    move_window(window_start_x + dx, window_start_y + dy)
+                    new_x = window_start_x + dx
+                    new_y = window_start_y + dy
+
+                    # Debug small movement
+                    # print(f"GRIP MOVE dx={dx:.1f}, dy={dy:.1f}, new=({new_x:.1f}, {new_y:.1f})")
+
+                    move_window(int(new_x), int(new_y))
         else:
             if drag_mode:
                 drag_mode = False
                 print("✋ GRIP RELEASED")
 
+                # Start 1.5s timeout window where other gestures are blocked
+                grip_timeout_until = time.time() + 1.5
+
+        # ======================================================
+        # ALT+TAB GESTURE SEQUENCE WITH TIME TOLERANCE (SMOOTHED)
+        # ======================================================
+        now = time.time()
+
+        # PART 1: detect STOP gesture
+        if gesture_ui == "stop":
+            stop_timestamp = now
+
+        # PART 2: detect STOP_INVERTED within tolerance
+        elif gesture_ui == "stop_inverted":
+            if stop_timestamp and (now - stop_timestamp) <= STOP_TOLERANCE:
+                print("🔀 ALT+TAB MODE STARTED")
+                alt_tab_mode = True
+                pyautogui.keyDown("alt")
+                pyautogui.press("tab")  # first switch
+                last_tab_time = now
+                stop_timestamp = None
+
+        # PART 3: While in ALT+TAB mode, keep tabbing
+        if alt_tab_mode and gesture_ui == "stop_inverted":
+            if now - last_tab_time >= TAB_INTERVAL:
+                pyautogui.press("tab")
+                print("➡️ ALT+TAB switch")
+                last_tab_time = now
+
+        # PART 4: EXIT ALT+TAB on STOP
+        if alt_tab_mode and gesture_ui == "stop":
+            print("✔️ ALT+TAB SELECTED WINDOW")
+            pyautogui.keyUp("alt")
+            alt_tab_mode = False
+            stop_timestamp = None
+
+        # ------------------------------------------------------
+        # SCREENSHOT CONTROL (gesture = "take_picture", SMOOTHED)
+        # ------------------------------------------------------
+        if gesture_ui == "take_picture":
+            now = time.time()
+            if now - last_screenshot_time >= SCREENSHOT_COOLDOWN:
+                screenshot_dir = "screenshots"
+                os.makedirs(screenshot_dir, exist_ok=True)
+
+                ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                file_path = os.path.join(screenshot_dir, f"screenshot_{ts}.png")
+
+                img_screen = pyautogui.screenshot()
+                img_screen.save(file_path)
+
+                print(f"📸 Screenshot saved → {file_path}")
+                last_screenshot_time = now
+
+        # MINIMIZE WINDOW (gesture = "little_finger", SMOOTHED)
+        if gesture_ui == "little_finger" and last_gesture_ui != "little_finger":
+            print("🫳 LITTLE FINGER → MINIMIZE WINDOW")
+            minimize_window()
+
+        # update last smoothed gesture
+        last_gesture_ui = gesture_ui
 
         # ------------------------------------------------------
         # Render UI
@@ -339,7 +458,7 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
         fps_history.append(fps)
         avg_fps = np.mean(fps_history)
 
-        ui = draw_ui(frame, gesture, conf, avg_fps)
+        ui = draw_ui(frame, gesture_ui, conf, avg_fps)
         cv2.imshow("EfficientNet-B2 Gesture Control", ui)
 
         key = cv2.waitKey(1) & 0xFF
@@ -350,7 +469,6 @@ def run_realtime_inference(checkpoint_path, camera_id=0):
     cap.release()
     cv2.destroyAllWindows()
     print("✅ Real-time inference ended.")
-    
 
 
 # ----------------------------------------------------------

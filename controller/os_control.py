@@ -2,6 +2,8 @@ import platform
 import pyautogui
 import time
 import subprocess
+import win32gui
+import win32con
 
 # Platform-specific imports
 win32gui = None
@@ -152,3 +154,8 @@ def move_window(x, y):
         subprocess.run(["osascript", "-e", script], check=False, capture_output=True)
     else:
         pass  # Not implemented for other platforms
+
+def minimize_window():
+    hwnd = win32gui.GetForegroundWindow()
+    if hwnd:
+        win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
