@@ -173,13 +173,27 @@ def validate(model, loader, criterion, epoch):
     f1 = f1_score(y_true, y_pred, average="macro")
     bal_acc = balanced_accuracy_score(y_true, y_pred)
 
-    try:
-        auc_val = roc_auc_score(y_true, y_score, multi_class="ovr")
-    except Exception:
+    # Robust AUC computation
+    unique_labels = np.unique(y_true)
+    if unique_labels.shape[0] < 2:
+        # AUC is undefined if only one class is present
         auc_val = float("nan")
+    else:
+        try:
+            # restrict to actually present labels
+            auc_val = roc_auc_score(
+                y_true,
+                y_score,
+                multi_class="ovr",
+                labels=unique_labels
+            )
+        except Exception as e:
+            print(f"[WARN] AUC computation failed: {e}")
+            auc_val = float("nan")
 
     avg_loss = total_loss / len(loader.dataset)
     return avg_loss, acc, f1, bal_acc, auc_val
+
 
 
 # -----------------------------------------------------------
@@ -378,10 +392,20 @@ if __name__ == "__main__":
     acc = (y_true == y_pred).mean()
     f1 = f1_score(y_true, y_pred, average="macro")
     balacc = balanced_accuracy_score(y_true, y_pred)
-    try:
-        auc_test = roc_auc_score(y_true, y_score, multi_class="ovr")
-    except Exception:
+    unique_labels = np.unique(y_true)
+    if unique_labels.shape[0] < 2:
         auc_test = float("nan")
+    else:
+        try:
+            auc_test = roc_auc_score(
+                y_true,
+                y_score,
+                multi_class="ovr",
+                labels=unique_labels
+            )
+        except Exception as e:
+            print(f"[WARN] Test AUC computation failed: {e}")
+            auc_test = float("nan")
 
     print("\n📊 FINAL TEST METRICS")
     print(f"  ACC = {acc:.4f}")

@@ -3,29 +3,17 @@
 """
 Dataset Builder Module
 
-This module loads the HaGRID dataset, applies:
+This module loads the HaGRID dataset and applies:
 - image quality filtering
 - class balancing rules
-- train/val/test splitting
 
-It outputs:
-- train_data.json
-- val_data.json
-- test_data.json
+⚠ NO LONGER performs train/val/test splitting.
+Splitting is now handled exclusively in preprocess_hagrid.py
+to ensure STRATIFIED and LEAKAGE-FREE splits.
 
-Each file contains a list of:
-{
-    "path": "...",
-    "label": "gesture_name",
-    "class_index": int
-}
-
-This module ties together:
-- dataset_inspection.py
-- image_quality.py
-- class_balance.py
-- transform_config.py
-
+Outputs:
+- Cleaned, balanced dataset available through:
+    builder.entries = [ { "path": "...", "label": "..." }, ... ]
 """
 
 import os
@@ -33,21 +21,18 @@ import json
 import random
 import cv2
 from tqdm import tqdm
+
 from preprocessing.dataset_inspection import DatasetInspector
 from preprocessing.image_quality import ImageQualityAnalyzer
 from preprocessing.class_balance import ClassBalanceAnalyzer
 from preprocessing.transform_config import (
     DATASET_PATH,
     REPORT_DIR,
-    TRAIN_SPLIT,
-    VAL_SPLIT,
-    TEST_SPLIT,
     CLASS_BALANCE_MODE,
     BLUR_THRESHOLD,
     BRIGHTNESS_LOW,
     BRIGHTNESS_HIGH,
     CONTRAST_THRESHOLD,
-    RANDOM_SEED
 )
 
 
@@ -71,15 +56,30 @@ class DatasetBuilder:
         self.dataset_path = dataset_path
         self.inspector = DatasetInspector(dataset_path)
 
+        # After load:
+        self.paths = []
+        self.labels = []
+        self.entries = []   # final unified list
+
+
     # ------------------------------------------------
     # Step 1: Load paths and labels
     # ------------------------------------------------
     def load_dataset(self):
         print("\n📥 Loading dataset...", self.dataset_path)
         self.inspector.collect_images()
+
         self.paths = self.inspector.image_paths
         self.labels = self.inspector.labels
+
         print(f"   → Images loaded: {len(self.paths)}")
+
+        # Build initial entries list
+        self.entries = [
+            {"path": p, "label": lbl}
+            for p, lbl in zip(self.paths, self.labels)
+        ]
+
 
     # ------------------------------------------------
     # Step 2: Image Quality Filtering
@@ -127,40 +127,39 @@ class DatasetBuilder:
             if contrast < CONTRAST_THRESHOLD:
                 results["bad_contrast"].append(img_path)
 
-        # Merge bad images
+        # Merge all bad images
         bad_images = set(
-            results["blurry"] +
-            results["too_dark"] +
-            results["too_bright"] +
-            results["bad_contrast"]
+            results["blurry"]
+            + results["too_dark"]
+            + results["too_bright"]
+            + results["bad_contrast"]
         )
 
         print(f"\n🚫 Bad images identified: {len(bad_images)}")
 
         # Filter clean samples
-        good_paths = []
-        good_labels = []
+        good_entries = []
+        for e in self.entries:
+            if e["path"] not in bad_images:
+                good_entries.append(e)
 
-        for p, lbl in zip(self.paths, self.labels):
-            if p not in bad_images:
-                good_paths.append(p)
-                good_labels.append(lbl)
+        self.entries = good_entries
+        self.paths = [e["path"] for e in self.entries]
+        self.labels = [e["label"] for e in self.entries]
 
-        self.paths = good_paths
-        self.labels = good_labels
-
-        # Save report
         save_json(results, os.path.join(REPORT_DIR, "quality_filtered_images.json"))
-    
-        print(f"🧹 Remaining after filtering: {len(self.paths)}")
+        print(f"🧹 Remaining after filtering: {len(self.entries)}")
+
 
     # ------------------------------------------------
-    # Step 3: Class Balance Analysis
+    # Step 3: Class Balance Analysis + Oversampling
     # ------------------------------------------------
     def balance_classes(self):
         print("\n📊 Analyzing class balance...")
 
-        analyzer = ClassBalanceAnalyzer(self.labels)
+        labels = [e["label"] for e in self.entries]
+        analyzer = ClassBalanceAnalyzer(labels)
+
         analyzer.export_report(os.path.join(REPORT_DIR, "class_balance_report.json"))
 
         if CLASS_BALANCE_MODE == "none":
@@ -168,120 +167,56 @@ class DatasetBuilder:
             return
 
         if CLASS_BALANCE_MODE == "oversample_minority":
-            print("   → Applying oversampling...")
+            print("   → Applying oversampling...\n")
             self._oversample(analyzer)
             return
 
-        # Weighted sampler mode is handled at DataLoader stage.
-        print("   → Using WeightedRandomSampler (configured at DataLoader stage).")
+        print("   → Using WeightedRandomSampler (handled in DataLoader).")
+
 
     # Oversampling strategy
     def _oversample(self, analyzer):
-        """
-        Oversample minority classes up to the largest class count.
-        Adds progress bars for large datasets.
-        """
         class_counts = analyzer.class_counts
         max_count = max(class_counts.values())
 
         print(f"   → Target per-class size: {max_count}")
 
-        # Build per-class lists
+        # Build grouped dict
         grouped = {cls: [] for cls in analyzer.classes}
-        for p, lbl in tqdm(zip(self.paths, self.labels),
-                        total=len(self.paths),
-                        desc="🔄 Grouping by class",
-                        unit="img"):
-            grouped[lbl].append(p)
+        for e in self.entries:
+            grouped[e["label"]].append(e)
 
-        new_paths = []
-        new_labels = []
+        new_entries = []
 
         print("\n🔁 Oversampling classes...\n")
 
         for cls in tqdm(analyzer.classes, desc="📈 Oversampling", unit="class"):
-            cls_paths = grouped[cls]
+            entries_for_cls = grouped[cls]
 
-            if len(cls_paths) >= max_count:
-                # Undersample
-                selected = cls_paths[:max_count]
+            if len(entries_for_cls) >= max_count:
+                selected = entries_for_cls[:max_count]
             else:
-                # Oversample with replacement
-                repeats = max_count // len(cls_paths)
-                remainder = max_count % len(cls_paths)
-                selected = cls_paths * repeats + cls_paths[:remainder]
+                repeats = max_count // len(entries_for_cls)
+                remainder = max_count % len(entries_for_cls)
 
-            new_paths.extend(selected)
-            new_labels.extend([cls] * len(selected))
+                selected = entries_for_cls * repeats + entries_for_cls[:remainder]
 
-        self.paths = new_paths
-        self.labels = new_labels
+            new_entries.extend(selected)
 
-        print("\n✅ Oversampling complete.")
-        print(f"   → New dataset size: {len(self.paths)}")
+        # Replace dataset
+        self.entries = new_entries
+        self.paths = [e["path"] for e in new_entries]
+        self.labels = [e["label"] for e in new_entries]
 
-    # ------------------------------------------------
-    # Step 4: Train/Val/Test Split
-    # ------------------------------------------------
-    def split_dataset(self):
-        print("\n✂️ Splitting dataset into Train/Val/Test...")
-
-        data = list(zip(self.paths, self.labels))
-        random.seed(RANDOM_SEED)
-        random.shuffle(data)
-
-        total = len(data)
-        train_end = int(total * TRAIN_SPLIT)
-        val_end = train_end + int(total * VAL_SPLIT)
-
-        self.train_data = data[:train_end]
-        self.val_data   = data[train_end:val_end]
-        self.test_data  = data[val_end:]
-
-        print(f"   → Train: {len(self.train_data)}")
-        print(f"   → Val:   {len(self.val_data)}")
-        print(f"   → Test:  {len(self.test_data)}")
-
-    # ------------------------------------------------
-    # Step 5: Export final JSON splits
-    # ------------------------------------------------
-    def export_splits(self):
-        output_files = {
-            "train": os.path.join(REPORT_DIR, "train_split.json"),
-            "val":   os.path.join(REPORT_DIR, "val_split.json"),
-            "test":  os.path.join(REPORT_DIR, "test_split.json"),
-        }
-
-        for name, path in output_files.items():
-            if name == "train":
-                json_data = [
-                    {"path": p, "label": lbl}
-                    for (p, lbl) in self.train_data
-                ]
-            elif name == "val":
-                json_data = [
-                    {"path": p, "label": lbl}
-                    for (p, lbl) in self.val_data
-                ]
-            else:
-                json_data = [
-                    {"path": p, "label": lbl}
-                    for (p, lbl) in self.test_data
-                ]
-
-            save_json(json_data, path)
+        print(f"\n✅ Oversampling complete. New dataset size: {len(self.entries)}")
 
 
 # ----------------------------------------------------
-# Standalone execution
+# Standalone (debug)
 # ----------------------------------------------------
 if __name__ == "__main__":
     builder = DatasetBuilder()
-
     builder.load_dataset()
     builder.filter_by_quality()
     builder.balance_classes()
-    builder.split_dataset()
-    builder.export_splits()
-
-    print("\n✅ Dataset building complete!")
+    print("\n🔧 DatasetBuilder completed (no splitting here).")
