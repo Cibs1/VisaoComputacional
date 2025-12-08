@@ -1,0 +1,13 @@
+mediapipe>=0.10.0
+scikit-learn>=1.3.0
+opencv-python>=4.8.0
+numpy>=1.24.0
+tqdm>=4.66.0
+
+# Opcional - se quiser usar PyTorch MLP em vez de scikit-learn
+# torch>=2.0.0
+# torchvision>=0.15.0
+
+# Opcional - se quiser fazer fine-tune (Opção 1)
+# tensorflow>=2.13.0
+# mediapipe-model-maker>=0.2.0
