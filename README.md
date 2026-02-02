@@ -179,17 +179,29 @@ python inference/real_time_test.py --checkpoint training/checkpoints/best_model.
 
 Supported OS gestures:
 Gesture	Action
+
 one	Move cursor
+
 point	Click
+
 fist → palm	Maximize window
+
 palm → fist	Restore window
+
 grip	Drag window
+
 mute (hold 1s)	Mute
+
 two_up + mute	Unmute
+
 stop → stop_inverted	ALT-TAB cycling
+
 little_finger	Minimize window
+
 take_picture	Screenshot
+
 xsign (hold 1s)	Close active window
+
 🧩 7. Project Structure
 project/
 │
