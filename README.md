@@ -252,4 +252,5 @@ If the you have no good GPU go to mediapipe_training and use that architecture t
 # Program working
 
 You can see our presentation in this link to see the model working:
-https://drive.google.com/file/d/162CU87Rbj6b0Iq4u2pUbt5ERLVjf3sLa/view?usp=sharing
+[https://drive.google.com/file/d/162CU87Rbj6b0Iq4u2pUbt5ERLVjf3sLa/view?usp=sharing
+](https://docs.google.com/presentation/d/1nVjdgEE64l60EnJcJ8sfYMzr8S_dzeoH/edit?usp=sharing&ouid=105582485803329713828&rtpof=true&sd=true)
